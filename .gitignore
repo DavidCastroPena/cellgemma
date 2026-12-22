@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# CellGemma run artifacts (regenerate by re-running the notebook)
+*.npy
+prompt_*.txt
+text_*.txt
+genes_*.json
+runs/

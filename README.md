@@ -6,13 +6,28 @@ Google DeepMind's open model for predicting cellular responses to
 perturbations, released 1 December 2026.
  
 The published example does not run as-is on free hardware. This repo
-documents what goes wrong and how to get past it.
+documents what goes wrong and how to get past it, and then measures how
+reproducible the model's output actually is.
+ 
+### Two configurations, two notebooks
+ 
+These are different experiments and the distinction matters when reading
+results:
+ 
+| Notebook | Hardware | Precision | What it is for |
+|---|---|---|---|
+| `notebooks/01_setup_t4_4bit.ipynb` | free Colab T4 | 4-bit NF4 | getting the model to run at all; the setup guide below describes this one |
+| `notebooks/02_replicates_l4_bf16.ipynb` | Colab L4, 15.46 GB | full bf16, unquantized | **produced every result in `results/`** |
+ 
+Quantization shifts the numbers, so the quantitative work was redone in full
+bf16 on an L4. The setup guide below still describes the T4 path, because
+that is the one most people will hit first.
  
 ---
  
 ## Quickstart
  
-1. Upload `cellgemma_clean.ipynb` to [Colab](https://colab.research.google.com)
+1. Upload `notebooks/01_setup_t4_4bit.ipynb` to [Colab](https://colab.research.google.com)
 2. Runtime → Change runtime type → **T4 GPU**
 3. Runtime → **Run all**
  
@@ -126,12 +141,53 @@ gene lists.
  
 ## Repo contents
  
-| File | What it is |
-|---|---|
-| `cellgemma_clean.ipynb` | Runs the two stock examples end to end on a T4, saving prompts, inputs and outputs to Drive |
+| Path | What it is | GPU? |
+|---|---|---|
+| `notebooks/01_setup_t4_4bit.ipynb` | Two stock examples end to end on a T4, 4-bit | yes |
+| `notebooks/02_replicates_l4_bf16.ipynb` | L4 / bf16; the 5-replicate run and Jaccard analysis | yes |
+| `client/` | Talk to a vLLM-served endpoint; supersedes the notebooks | remote |
+| `analysis/verify_replicates.py` | Re-derives experiment 01 from raw output | no |
+| `analysis/baseline_vs_model.py` | Splits a prediction into free hint vs model | no |
+| `experiments/test_a_preflight.py` | Can Test A detect anything? | no |
+| `experiments/test_a_select_cells.py` | Which control cells should Test A use? | no |
+| `experiments/test_a_cell_identity.py` | Same drug, different control cells | yes |
+| `experiments/test_b_drug_identity.py` | Invented drug name, real SMILES | yes |
+| `notes/` | Concepts and how to read the results | — |
+| `results/` | Findings | — |
+ 
+Everything under `analysis/`, plus the two pre-flight scripts, runs without a
+GPU — any published number can be re-derived from saved artifacts alone.
  
 Generated artifacts (`*.npy`, prompt and output text) are gitignored. Re-run
-the notebook to regenerate them.
+a notebook to regenerate them.
+ 
+---
+ 
+## Findings
+ 
+**Decoding variance** (`results/01a_corrections.md`). Five replicates of
+Panobinostat on one control cell, byte-identical prompt, temperature 0.7, only
+the seed differing. Up-regulated gene lists overlap at Jaccard 0.555 between
+runs, down-regulated at 0.766 — against a chance level of about 0.05. Rank
+spread grows in proportion to rank with no stability cliff, so rank
+differences carry information only beyond roughly 2× separation.
+ 
+Three corrections to the original writeup are recorded there: the 2,048-gene
+cap is the `max_new_tokens` budget rather than an output format; the stable-core
+denominator should be unique genes, not emitted tokens; and `reconstruct()`
+lets repeated genes overwrite their own effect size.
+ 
+**Where the magnitude comes from** (`results/02_baseline_decomposition.md`).
+`predicted_expr = baseline + residual`, where the baseline is free and
+deterministic and the residual comes from the model's ranking. The model
+contributes 95% of the change by L2 and 80% by L1 — so the stochastic term is
+the signal, not a garnish. It also touches only 3,182 of 19,720 genes; for the
+rest, the prediction is a constant.
+ 
+**Test A pre-work** (`results/03_preflight_and_selection.md`). Control cells
+are distinguishable enough in the prompt for a cell-identity test to be
+meaningful, and cells 18 and 70 were selected over the original 1/2/3 as more
+distinguishable at matched sequencing depth.
  
 ---
  
