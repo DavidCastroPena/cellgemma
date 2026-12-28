@@ -50,11 +50,22 @@ class CellGemmaClient:
 
     def generate(self, prompt: str, n: int = 1, temperature: float = 0.7,
                  max_tokens: int = 8192, seed: int | None = None,
-                 verbose: bool = True) -> list[str]:
+                 stream: bool = True, verbose: bool = True) -> list[str]:
         """Return n independent completions for ONE prompt, in one request.
 
         This is the whole point: n replicates share a single prefill of your
         ~4,000-token prompt and decode concurrently. Sequential calls do not.
+
+        NOTE on `stream`: default True, and you almost certainly want it.
+        A full n=5 x 8,192-token generation takes ~3 minutes, during which a
+        non-streamed request sends no bytes at all. RunPod serves pods through
+        a Cloudflare-fronted proxy that closes any connection whose origin has
+        been silent for 120 s, so the request dies with HTTP 524 while the GPU
+        is still working normally. Streaming keeps bytes flowing and the timer
+        never fires. It does not make generation faster -- same work, same
+        duration -- it just keeps the connection alive. Set stream=False only
+        on a direct ip:port with no proxy in between, where it additionally
+        reports exact token usage.
 
         NOTE on `seed`: vLLM applies one seed to the request. Setting it makes
         the SET of n samples reproducible; it does NOT give you n independently
@@ -62,7 +73,7 @@ class CellGemmaClient:
         when you need to reproduce a specific batch exactly.
         """
         t0 = time.time()
-        resp = self._client.completions.create(
+        common = dict(
             model=self.model,
             prompt=wrap_prompt(prompt),
             max_tokens=max_tokens,
@@ -71,15 +82,38 @@ class CellGemmaClient:
             stop=[STOP_TOKEN],
             seed=seed,
         )
-        texts = [c.text.strip() for c in resp.choices]
+
+        if not stream:
+            resp = self._client.completions.create(**common)
+            texts = [c.text.strip() for c in resp.choices]
+            finish = [getattr(c, "finish_reason", None) for c in resp.choices]
+            ntok = resp.usage.completion_tokens if resp.usage else 0
+            if verbose:
+                dt = time.time() - t0
+                print(f"  {n} sample(s) in {dt/60:.1f} min "
+                      f"({dt/n:.0f}s each, {ntok:,} output tokens total)")
+        else:
+            # The n samples arrive interleaved; ch.index says which sample a
+            # chunk belongs to, so they must be reassembled per index rather
+            # than concatenated in arrival order.
+            texts = [""] * n
+            finish: list[str | None] = [None] * n
+            nchunk = 0
+            for chunk in self._client.completions.create(stream=True, **common):
+                for ch in chunk.choices:
+                    texts[ch.index] += ch.text or ""
+                    if ch.finish_reason:
+                        finish[ch.index] = ch.finish_reason
+                nchunk += 1
+                if verbose and nchunk % 2000 == 0:
+                    print(f"    {nchunk:,} chunks, "
+                          f"{(time.time()-t0)/60:.1f} min", flush=True)
+            texts = [t.strip() for t in texts]
+            if verbose:
+                print(f"  {n} sample(s) in {(time.time()-t0)/60:.1f} min")
 
         if verbose:
-            dt = time.time() - t0
-            out = resp.usage.completion_tokens if resp.usage else 0
-            print(f"  {n} sample(s) in {dt/60:.1f} min "
-                  f"({dt/n:.0f}s each, {out:,} output tokens total)")
-            for i, c in enumerate(resp.choices):
-                fr = getattr(c, "finish_reason", None)
+            for i, fr in enumerate(finish):
                 if fr == "length":
                     print(f"    sample {i}: hit max_tokens -- list is TRUNCATED, "
                           f"not finished. This is the 2,048 artifact.")
