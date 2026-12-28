@@ -36,8 +36,8 @@ Chance overlap for lists this size is about 0.05, so both are well above
 random. Upregulation is consistently noisier than downregulation.
 
 Binning rank spread by rank shows no stability cliff. Spread grows roughly
-linearly with rank throughout, about 1.0 × rank for up and 0.5 × rank for
-down. The model places a gene within about a factor of two of its rank,
+linearly with rank throughout, about 0.78 × rank for up and 0.50 × rank for
+down (least-squares through the origin). The model places a gene within about a factor of two of its rank,
 anywhere in the list.
 
 **Practical rule: rank differences mean something only when two genes are
@@ -98,7 +98,8 @@ python3 analysis/baseline_vs_model.py <same dir> --tag panobinostat
 
 `verify_replicates.py` recomputes every overlap, core size, rank-spread bin
 and chance baseline above. `baseline_vs_model.py` recomputes the
-decomposition.
+decomposition. `test_a_analyze.py` compares within-cell against across-cell
+replicate overlap with a permutation test.
 
 Two more CPU-only scripts decide an experiment before it costs anything:
 
@@ -121,11 +122,14 @@ for it.
 
 ```
 notebooks/01_setup_t4_4bit.ipynb      get the model running on free Colab
-notebooks/02_replicates_l4_bf16.ipynb the run that produced results/
-client/                               talk to a vLLM endpoint instead
+notebooks/02_replicates_l4_bf16.ipynb the L4 run behind results/01 and 02
+notebooks/03_runpod_client_and_test_a.ipynb
+                                      the A40/vLLM run, annotated throughout
+client/                               serve once, drive it from anywhere
 analysis/                             CPU only, re-derives every number
-experiments/                          pre-flight and the planned tests
-notes/                                how to read the results
+experiments/                          pre-flight and cell selection
+experiments/archive/                  superseded or answered elsewhere, with reasons
+notes/                                how to read the results, and what breaks
 results/                              findings
 ```
 
@@ -135,16 +139,26 @@ results/                              findings
 | `analysis/baseline_vs_model.py` | no | splits a prediction into baseline vs model |
 | `experiments/test_a_preflight.py` | no | can a cell-identity test detect anything |
 | `experiments/test_a_select_cells.py` | no | picks cells for it |
-| `experiments/test_a_cell_identity.py` | yes | same drug, different control cells |
+| `analysis/test_a_analyze.py` | no | within-cell vs across-cell overlap, permutation test |
 | `client/run_replicates.py` | remote | batched replicates against an endpoint |
+
+Generation now goes through `client/run_replicates.py --cell-idx`; the old
+GPU-local Test A script is in `experiments/archive/` with an explanation.
 
 ### Two configurations
 
 `01` is 4-bit NF4 on a T4, which is how you get the model running at all.
-`02` is full bf16 on an L4 and produced everything in `results/`.
+`02` is full bf16 on an L4 and produced `results/01` and `results/02`.
 Quantization shifts the numbers, so the quantitative work was redone
-unquantized. The setup guide below describes `01`, because that is the wall
-most people hit first.
+unquantized. `03` is a rented A40 served by vLLM, with Colab reduced to a
+client holding no model at all — the setup for that is `client/SETUP.md`, and
+`notes/operations.md` records what goes wrong on rented hardware.
+
+The 01→02 results replicate on the 02→03 stack swap to about one percent,
+across a different GPU, precision path and inference engine. Details in
+`results/01_decoding_variance.md`.
+
+The T4 setup guide below is kept because it is the wall most people hit first.
 
 ---
 

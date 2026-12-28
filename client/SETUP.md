@@ -1,66 +1,120 @@
 # Getting off Colab in about 20 minutes
 
+Serve the model once on a rented GPU, then drive it from anywhere — a laptop, a
+script, or a Colab notebook with no GPU runtime at all. Everything in
+`analysis/` stays CPU-only.
+
+Verified 27 Dec 2026 on RunPod. For the failure modes behind each choice here,
+see `notes/operations.md`.
+
 ## 1. Pod
 
-RunPod → Deploy → pick **L40S 48GB** (the card that lets you batch; an L4's
-24 GB fits the 15.46 GB model but leaves no room for concurrent KV caches).
+RunPod → Deploy. An **A40 48GB** at ~$0.60/hr is enough and was what this work
+used; any 48 GB card works. The 15.46 GB of weights fit in 24 GB, but batching
+replicates needs headroom for concurrent KV caches, and batching is where the
+speed comes from.
 
-Before deploying, create a **Network Volume** (~50 GB) and attach it. Without
-one, every new pod re-downloads 15.5 GB of weights.
+Attach a **Network Volume** (~50 GB) first. Without one every new pod
+re-downloads 15.5 GB.
 
-Template: any `vllm/vllm-openai` image, or the PyTorch template and install
-vLLM yourself. Expose port 8000.
+Container image: **`vllm/vllm-openai:latest`**.
 
-## 2. Serve
+> Use that image, not the PyTorch template. Installing vLLM into the PyTorch
+> template costs hours in dependency conflicts and the environment does not
+> survive a container restart. Pin a version for reproducible work — this used
+> vLLM **0.36.0**.
 
-On the pod:
+Set, under the template's overrides:
 
-```bash
-export HF_HOME=/workspace/hf          # cache on the network volume
-vllm serve google/cellgemma-e4b \
-    --max-model-len 16384 \
-    --port 8000 \
-    --host 0.0.0.0
+| field | value |
+|---|---|
+| HTTP port | `8000` |
+| env `HF_HOME` | `/workspace/hf` — cache on the volume, not the container |
+| start command | *bare arguments only*, see below |
+
+```
+--model google/cellgemma-e4b --max-model-len 16384 --port 8000 --host 0.0.0.0
 ```
 
-First start downloads the weights; later starts are instant because of the
-volume. Confirm with `curl localhost:8000/v1/models`.
+> RunPod **appends** the start command to the image entrypoint. Writing
+> `vllm serve google/cellgemma-e4b ...` produces `vllm serve vllm serve ...`
+> and the container exits with code 2.
 
-## 3. Drive the thing from your laptop
+## 2. Wait for it to serve
 
-```bash
-pip install openai numpy torch safetensors huggingface_hub
-python3 run_replicates.py \
-    --base-url http://<POD_IP>:<MAPPED_PORT>/v1 \
-    --n 5 --tag-prefix rep --out ./runs/smoke
+First start downloads ~14.4 GB; later starts are near-instant thanks to the
+volume. Watch the container log for:
+
+```
+Application startup complete.
 ```
 
-Start with `--n 5` and compare against the original Colab run before trusting
-anything. Then `--n 20` for the consensus curve.
+Then confirm from outside the pod — a "Running" status does not mean it is
+serving:
 
-If 20 concurrent 8K-token sequences is too much for the card, use
-`--batch 5` to split into chunks — still four requests instead of twenty.
+```bash
+curl https://<pod-id>-8000.proxy.runpod.net/v1/models
+```
 
-## Things that will bite you
+> If the model fails to load with `config.json is not a valid JSON file`, a
+> killed container left a zero-byte file in the cache. Do not try to repair it.
+> Point `HF_HOME` at a fresh directory (`/workspace/hf2`) and let it re-download.
 
-**`/v1/completions`, never `/v1/chat/completions`.** The repo has no chat
-template. The client uses the right one.
+## 3. Drive it
 
-**The turn wrapper.** vLLM will not add `<bos><|turn>user…` for you. The
-client does it; `wrap_prompt()` is the only place it's defined.
+```bash
+pip install openai safetensors huggingface_hub numpy
+```
 
-**Context ceiling.** 16,384 tokens total. Your prompt is ~4,000, leaving
-~12,000 for output — about 3,000 genes per direction. You can test past the
-2,048 truncation, but not far past it.
+```python
+from cellgemma_client import CellGemmaClient
 
-**`finish_reason == "length"`** means the list was cut off, not finished. The
-client prints a warning when it happens. That is the 2,048 artifact, and now
-you can see it per-sample instead of inferring it.
+cg = CellGemmaClient(base_url="https://<pod-id>-8000.proxy.runpod.net/v1")
+assert cg.health()
 
-**Stop the pod when you're done.** Billed per second while running; the
-volume persists so you lose nothing.
+texts = cg.generate(prompt, n=5, temperature=0.7)   # 5 replicates, ONE request
+```
 
-## Cost
+`n=5` shares a single prefill of the ~13,000-character prompt and decodes
+concurrently: 2.9 minutes for five samples on an A40, barely more than one.
+Request replicates as `n=k`, never as k sequential calls.
 
-L40S around $0.79/hr. The whole remaining program — Test A, Test B, and the
-n=20 consensus run — is a couple of evenings, call it $10.
+Streaming is on by default and you want it. A non-streamed request sends no
+bytes for the whole generation, and RunPod's proxy sits behind Cloudflare,
+which closes any connection silent for 120 seconds — so a non-streamed `n=5`
+reliably dies with **HTTP 524** while the GPU is working normally. Pass
+`stream=False` only on a direct `ip:port` with no proxy in between.
+
+## 4. Replicates end to end
+
+```bash
+python3 client/run_replicates.py \
+    --base-url https://<pod-id>-8000.proxy.runpod.net/v1 \
+    --cell-idx 0 --n 5 --out <outdir> --tag-prefix rep
+```
+
+Writes `prompt.txt`, `genes.json`, `baseline.npy`, `ctrl_expr.npy`,
+`config.json`, and per-replicate `text_rep*.txt` plus decoded `.npy`. Then,
+with no GPU:
+
+```bash
+python3 analysis/verify_replicates.py <outdir> --tags rep1,rep2,rep3,rep4,rep5
+```
+
+Expect UP ≈ 0.549 and DOWN ≈ 0.757 on Tahoe cell 0 with Panobinostat. Those are
+the reproduction gate: they match the original Colab/L4 run to about one
+percent, so hitting them means the client is byte-equivalent to the notebook and
+later results are comparable to the published ones.
+
+Run `--help` before assuming a flag name. argparse converts hyphens to
+underscores, so the code reads `args.cell_idx` while the flag is `--cell-idx`.
+
+## 5. Stop the pod
+
+Billing runs while the pod is *running*, configuration and idle time included.
+An A40 left up overnight is $14.40. Stop it between sessions — the volume and
+its model cache persist, and a restart serves in about five minutes.
+
+An idle stopped pod does not hold its GPU. If the card is gone when you return,
+accept RunPod's offer to migrate the pod data; only the pod ID changes, which
+means the proxy URL above changes with it.
